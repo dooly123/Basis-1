@@ -119,8 +119,9 @@ namespace BasisNetworkServer.BasisNetworkingReductionSystem
         public static float MediumDistanceSq = 100f;    // 10m
         public static float LowDistanceSq = 400f;       // 20m
 
-        // Delta compression: keyframe every N source updates (per player)
-        public const int KeyframeInterval = 5;
+        // Delta compression: keyframe every N source updates (per player).
+        // High quality skips delta entirely (always keyframe) for finger fidelity.
+        public const int KeyframeInterval = 3;
 
         // Tick slicing: only process a subset of receivers each tick to spread the O(N²) work.
         // Adaptive: increases when ticks take too long, decreases when under budget.
@@ -372,26 +373,43 @@ namespace BasisNetworkServer.BasisNetworkingReductionSystem
                         // Decide keyframe vs delta — hold the lock to get a consistent snapshot
                         lock (stateJ.DeltaStateLock)
                         {
-                            bool needsKeyframe = stateJ.HasReceivedKeyframe[qi] == null
-                                || !stateJ.HasReceivedKeyframe[qi].Get(playerI.id)
-                                || qualityChanged;
-
-                            if (needsKeyframe || !stateJ.DeltaComputed[qi])
+                            // High quality (qi=3): always send full keyframe, never delta.
+                            // Close players need every frame fresh for finger fidelity —
+                            // delta compression can starve fingers when Sequenced delivery
+                            // drops keyframes, leaving clients stuck with stale baselines.
+                            if (qi == 3)
                             {
-                                // Send keyframe using pre-serialized bytes
+                                // Send current data as keyframe (always fresh)
                                 SendPreSerialized(peer, stateJ, qi, startAtZeroInterval,
                                     BasisNetworkCommons.PlayerAvatarChannel,
                                     stateJ.SerializedKeyframe, stateJ.SerializedKeyframeLength);
 
-                                // Mark recipient as having received this baseline
+                                // Keep baseline tracking in sync for if quality downgrades later
                                 stateJ.HasReceivedKeyframe[qi]?.Set(playerI.id, true);
                             }
                             else
                             {
-                                // Send delta using pre-serialized bytes
-                                SendPreSerialized(peer, stateJ, qi, startAtZeroInterval,
-                                    BasisNetworkCommons.DeltaPlayerAvatarChannel,
-                                    stateJ.SerializedDelta, stateJ.SerializedDeltaLength);
+                                bool needsKeyframe = stateJ.HasReceivedKeyframe[qi] == null
+                                    || !stateJ.HasReceivedKeyframe[qi].Get(playerI.id)
+                                    || qualityChanged;
+
+                                if (needsKeyframe || !stateJ.DeltaComputed[qi])
+                                {
+                                    // Send keyframe using pre-serialized bytes
+                                    SendPreSerialized(peer, stateJ, qi, startAtZeroInterval,
+                                        BasisNetworkCommons.PlayerAvatarChannel,
+                                        stateJ.SerializedKeyframe, stateJ.SerializedKeyframeLength);
+
+                                    // Mark recipient as having received this baseline
+                                    stateJ.HasReceivedKeyframe[qi]?.Set(playerI.id, true);
+                                }
+                                else
+                                {
+                                    // Send delta using pre-serialized bytes
+                                    SendPreSerialized(peer, stateJ, qi, startAtZeroInterval,
+                                        BasisNetworkCommons.DeltaPlayerAvatarChannel,
+                                        stateJ.SerializedDelta, stateJ.SerializedDeltaLength);
+                                }
                             }
 
                             // Track quality we sent to this receiver
@@ -753,20 +771,34 @@ namespace BasisNetworkServer.BasisNetworkingReductionSystem
 
         private static void PreSerializeKeyframe(PlayerState state, int qi, LocalAvatarSyncMessage msg, ushort playerId)
         {
-            byte[] baselineArray = state.KeyframeBaseline[qi];
-            if (baselineArray == null || msg.array == null) return;
+            if (msg.array == null) return;
 
             var quality = (BitQuality)msg.DataQualityLevel;
             int expectedPayload = BasisAvatarBitPacking.ConvertToSize(quality);
 
-            // Skip if the baseline is undersized (e.g. client sent wrong quality level)
-            if (baselineArray.Length < expectedPayload)
+            // For High quality (qi=3), we never send deltas — always use current data
+            // so keyframes are always fresh (critical for finger fidelity).
+            // For other qualities, use the baseline array so delta decoding stays consistent.
+            byte[] payloadSource;
+            if (qi == 3)
             {
-                BNL.LogError($"[PreSerializeKeyframe] Baseline undersized for quality {quality}: got {baselineArray.Length}, need {expectedPayload}. Skipping.");
+                payloadSource = msg.array;
+            }
+            else
+            {
+                payloadSource = state.KeyframeBaseline[qi];
+                if (payloadSource == null)
+                    payloadSource = msg.array; // fallback if baseline not yet set
+            }
+
+            // Skip if the payload source is undersized
+            if (payloadSource.Length < expectedPayload)
+            {
+                BNL.LogError($"[PreSerializeKeyframe] Payload undersized for quality {quality}: got {payloadSource.Length}, need {expectedPayload}. Skipping.");
                 return;
             }
 
-            // [PlayerID:2][interval:1][quality:1][baselineSeq:1][baselineArray:N][additionalSize:1][additional...]
+            // [PlayerID:2][interval:1][quality:1][baselineSeq:1][payload:N][additionalSize:1][additional...]
             int additionalSize = 0;
             if (msg.AdditionalAvatarDatas != null && msg.AdditionalAvatarDatas.Length > 0)
             {
@@ -787,7 +819,7 @@ namespace BasisNetworkServer.BasisNetworkingReductionSystem
             writer.Put((byte)0); // interval placeholder
             writer.Put(msg.DataQualityLevel);
             writer.Put(state.BaselineSeq); // baseline sequence number
-            writer.Put(baselineArray, 0, expectedPayload);
+            writer.Put(msg.array, 0, expectedPayload);
 
             // Additional avatar data (from current msg)
             if (msg.AdditionalAvatarDatas == null || msg.AdditionalAvatarDatas.Length == 0 || msg.AdditionalAvatarDatas.Length > 256)
