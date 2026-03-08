@@ -19,6 +19,9 @@ public static class BasisNetworkHandleAvatar
     // Track which quality the baseline was built for (so we can decide whether to refresh).
     private static readonly ConcurrentDictionary<ushort, byte> BaselineQuality = new ConcurrentDictionary<ushort, byte>();
 
+    // Track baseline sequence number per player for delta validation.
+    private static readonly ConcurrentDictionary<ushort, byte> BaselineSequence = new ConcurrentDictionary<ushort, byte>();
+
     public static void HandleAvatarUpdate(NetPacketReader reader, DeliveryMethod deliveryMethod)
     {
         HandleFullAvatarUpdate(reader);
@@ -31,47 +34,72 @@ public static class BasisNetworkHandleAvatar
         if (!Message.TryDequeue(out ServerSideSyncPlayerMessage ssm))
             ssm = new ServerSideSyncPlayerMessage();
 
-        // Normal full deserialize – matches ServerSideSyncPlayerMessage.Serialize on server
-        ssm.Deserialize(reader);
+        // Read header manually to extract baselineSeq before the rest
+        ushort playerId = reader.GetUShort();
+        byte interval = reader.GetByte();
+        byte qualityByte = reader.GetByte();
+        byte baselineSeq = reader.GetByte();
 
-        ushort playerId = ssm.playerIdMessage.playerID;
+        var quality = (BitQuality)qualityByte;
 
-        // Cache baseline from first "full" message (or refresh if quality changed; policy below)
-        var lav = ssm.avatarSerialization;
+        ssm.playerIdMessage.playerID = playerId;
+        ssm.interval = interval;
 
-        if (lav.array != null)
+        if (!BasisAvatarBitPacking.IsValidQuality(quality))
         {
-            var q = (BitQuality)lav.DataQualityLevel;
+            BasisDebug.LogError($"Invalid quality in keyframe: {qualityByte}", BasisDebug.LogTag.Networking);
+            return;
+        }
 
-            if (BasisAvatarBitPacking.IsValidQuality(q))
+        int expectedSize = BasisAvatarBitPacking.ConvertToSize(quality);
+
+        if (reader.AvailableBytes < expectedSize)
+        {
+            BasisDebug.LogError($"Keyframe payload too small. Need {expectedSize}, have {reader.AvailableBytes}", BasisDebug.LogTag.Networking);
+            return;
+        }
+
+        // Read payload
+        if (ssm.avatarSerialization.array == null || ssm.avatarSerialization.array.Length != expectedSize)
+            ssm.avatarSerialization.array = new byte[expectedSize];
+
+        reader.GetBytes(ssm.avatarSerialization.array, expectedSize);
+        ssm.avatarSerialization.DataQualityLevel = qualityByte;
+
+        // Read additional data
+        if (reader.TryGetByte(out byte additionalCount))
+        {
+            ssm.avatarSerialization.AdditionalAvatarDataSize = additionalCount;
+            if (additionalCount > 0 && additionalCount <= 256)
             {
-                int expectedSize = BasisAvatarBitPacking.ConvertToSize(q);
-
-                if (lav.array.Length >= expectedSize)
+                ssm.avatarSerialization.LinkedAvatarIndex = reader.GetByte();
+                ssm.avatarSerialization.AdditionalAvatarDatas = new AdditionalAvatarData[additionalCount];
+                for (int i = 0; i < additionalCount; i++)
                 {
-                    bool hasBaseline = AvatarBaselines.TryGetValue(playerId, out var existing);
-                    bool hasQuality = BaselineQuality.TryGetValue(playerId, out var existingQ);
-
-                    // Always refresh baseline on every keyframe receipt so delta
-                    // compression stays in sync with server baselines.
-                    if (!hasBaseline || existing == null || existing.Length != expectedSize)
-                    {
-                        existing = new byte[expectedSize];
-                        AvatarBaselines[playerId] = existing;
-                    }
-                    Buffer.BlockCopy(lav.array, 0, existing, 0, expectedSize);
-                    BaselineQuality[playerId] = lav.DataQualityLevel;
+                    ssm.avatarSerialization.AdditionalAvatarDatas[i] = new AdditionalAvatarData();
+                    ssm.avatarSerialization.AdditionalAvatarDatas[i].Deserialize(reader);
                 }
             }
+            else
+            {
+                ssm.avatarSerialization.AdditionalAvatarDatas = null;
+            }
         }
+
+        // Update baseline from keyframe — this is the synchronization anchor
+        byte[] baseline;
+        if (!AvatarBaselines.TryGetValue(playerId, out baseline) || baseline == null || baseline.Length != expectedSize)
+        {
+            baseline = new byte[expectedSize];
+            AvatarBaselines[playerId] = baseline;
+        }
+        Buffer.BlockCopy(ssm.avatarSerialization.array, 0, baseline, 0, expectedSize);
+        BaselineQuality[playerId] = qualityByte;
+        BaselineSequence[playerId] = baselineSeq;
 
         if (BasisNetworkPlayers.RemotePlayers.TryGetValue(playerId, out BasisNetworkReceiver player))
         {
             BasisNetworkAvatarDecompressor.DecompressAndProcessAvatar(player, ssm);
-        }
-        else
-        {
-            // Still keep baseline; player may spawn later.
         }
 
         Message.Enqueue(ssm);
@@ -89,8 +117,7 @@ public static class BasisNetworkHandleAvatar
 
     /// <summary>
     /// Handles a delta-compressed avatar update on DeltaPlayerAvatarChannel.
-    /// Wire format: [PlayerID:2][interval:1][quality:1][deltaPayload:M][additionalSize:1][additional...]
-    /// deltaPayload = [bitmask:4][changed_chunks:N*8]
+    /// Wire format: [PlayerID:2][interval:1][quality:1][baselineSeq:1][bitmask:4][changed_chunks:N*8][additionalSize:1][additional...]
     /// </summary>
     public static void HandleDeltaAvatarUpdate(NetPacketReader reader)
     {
@@ -130,8 +157,32 @@ public static class BasisNetworkHandleAvatar
         }
 
         // Decode XOR delta directly from reader into reconstructed payload
+        // DecodeDelta now reads baselineSeq first and returns it for validation
         byte[] reconstructed = new byte[expectedSize];
-        AvatarDeltaCompression.DecodeDelta(reader, baseline, reconstructed);
+        byte deltaSeq = AvatarDeltaCompression.DecodeDelta(reader, baseline, reconstructed);
+
+        // Validate baseline sequence — if mismatched, the delta was computed against
+        // a different baseline than what we have, so the result would be garbage
+        if (BaselineSequence.TryGetValue(playerId, out byte expectedSeq) && deltaSeq != expectedSeq)
+        {
+            // Baseline sequence mismatch — discard this delta and clear baseline
+            // to force keyframe receipt on next update
+            AvatarBaselines.TryRemove(playerId, out _);
+            BaselineQuality.TryRemove(playerId, out _);
+            BaselineSequence.TryRemove(playerId, out _);
+            return;
+        }
+
+        // Validate reconstructed position bytes for NaN/Inf (first 12 bytes = 3 floats)
+        if (expectedSize >= 12 && !ValidatePositionBytes(reconstructed))
+        {
+            // Corrupted data detected — clear baseline to force fresh keyframe
+            AvatarBaselines.TryRemove(playerId, out _);
+            BaselineQuality.TryRemove(playerId, out _);
+            BaselineSequence.TryRemove(playerId, out _);
+            BasisDebug.LogError($"Delta produced non-finite position for player {playerId}, forcing keyframe resync", BasisDebug.LogTag.Networking);
+            return;
+        }
 
         // Read additional avatar data (same format as keyframe)
         byte additionalCount = reader.GetByte();
@@ -167,6 +218,20 @@ public static class BasisNetworkHandleAvatar
 
         Message.Enqueue(ssm);
         TrimQueue();
+    }
+
+    /// <summary>
+    /// Validates that the first 12 bytes (3 floats for position) don't contain NaN or Infinity.
+    /// </summary>
+    private static bool ValidatePositionBytes(byte[] data)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            float val = BitConverter.ToSingle(data, i * 4);
+            if (float.IsNaN(val) || float.IsInfinity(val))
+                return false;
+        }
+        return true;
     }
 
     public static void HandleAvatarChangeMessage(NetPacketReader reader)

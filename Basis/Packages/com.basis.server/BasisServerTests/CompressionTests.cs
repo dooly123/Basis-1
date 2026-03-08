@@ -106,7 +106,7 @@ namespace BasisServerTests
     public class AvatarDeltaCompressionTests
     {
         [Fact]
-        public void EncodeDelta_IdenticalPayloads_ReturnsOnlyBitmask()
+        public void EncodeDelta_IdenticalPayloads_ReturnsOnlySeqAndBitmask()
         {
             byte[] current = { 1, 2, 3, 4, 5, 6, 7, 8 };
             byte[] baseline = { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -114,9 +114,10 @@ namespace BasisServerTests
 
             int written = AvatarDeltaCompression.EncodeDelta(current, baseline, delta);
 
-            Assert.Equal(AvatarDeltaCompression.BitmaskSize, written); // only bitmask, no chunks
-            // Bitmask should be zero
-            uint bitmask = BitConverter.ToUInt32(delta, 0);
+            // seq(1) + bitmask(4) = 5, no chunks
+            Assert.Equal(AvatarDeltaCompression.SeqSize + AvatarDeltaCompression.BitmaskSize, written);
+            // Bitmask should be zero (at offset 1, after seq byte)
+            uint bitmask = BitConverter.ToUInt32(delta, AvatarDeltaCompression.SeqSize);
             Assert.Equal(0u, bitmask);
         }
 
@@ -129,9 +130,9 @@ namespace BasisServerTests
 
             int written = AvatarDeltaCompression.EncodeDelta(current, baseline, delta);
 
-            // 1 chunk of 8 bytes + 4 byte bitmask = 12
-            Assert.Equal(12, written);
-            uint bitmask = BitConverter.ToUInt32(delta, 0);
+            // seq(1) + bitmask(4) + 1 chunk of 8 bytes = 13
+            Assert.Equal(13, written);
+            uint bitmask = BitConverter.ToUInt32(delta, AvatarDeltaCompression.SeqSize);
             Assert.Equal(1u, bitmask); // bit 0 set
         }
 
@@ -173,14 +174,14 @@ namespace BasisServerTests
         [Fact]
         public void MaxDeltaSize_CorrectCalculation()
         {
-            // 8 bytes = 1 chunk => 4 + 1*8 = 12
-            Assert.Equal(12, AvatarDeltaCompression.MaxDeltaSize(8));
-            // 16 bytes = 2 chunks => 4 + 2*8 = 20
-            Assert.Equal(20, AvatarDeltaCompression.MaxDeltaSize(16));
-            // 10 bytes = 2 chunks => 4 + 2*8 = 20
-            Assert.Equal(20, AvatarDeltaCompression.MaxDeltaSize(10));
-            // 1 byte = 1 chunk => 4 + 1*8 = 12
-            Assert.Equal(12, AvatarDeltaCompression.MaxDeltaSize(1));
+            // 8 bytes = 1 chunk => 1 + 4 + 1*8 = 13
+            Assert.Equal(13, AvatarDeltaCompression.MaxDeltaSize(8));
+            // 16 bytes = 2 chunks => 1 + 4 + 2*8 = 21
+            Assert.Equal(21, AvatarDeltaCompression.MaxDeltaSize(16));
+            // 10 bytes = 2 chunks => 1 + 4 + 2*8 = 21
+            Assert.Equal(21, AvatarDeltaCompression.MaxDeltaSize(10));
+            // 1 byte = 1 chunk => 1 + 4 + 1*8 = 13
+            Assert.Equal(13, AvatarDeltaCompression.MaxDeltaSize(1));
         }
 
         [Fact]
@@ -194,9 +195,9 @@ namespace BasisServerTests
             byte[] delta = new byte[AvatarDeltaCompression.MaxDeltaSize(current.Length)];
             int written = AvatarDeltaCompression.EncodeDelta(current, baseline, delta);
 
-            // Should only write bitmask (4) + one chunk (8) = 12
-            Assert.Equal(12, written);
-            uint bitmask = BitConverter.ToUInt32(delta, 0);
+            // Should only write seq(1) + bitmask(4) + one chunk(8) = 13
+            Assert.Equal(13, written);
+            uint bitmask = BitConverter.ToUInt32(delta, AvatarDeltaCompression.SeqSize);
             Assert.Equal(2u, bitmask); // bit 1 set (second chunk)
 
             byte[] output = new byte[baseline.Length];
@@ -236,11 +237,65 @@ namespace BasisServerTests
 
             AvatarDeltaCompression.EncodeDelta(current, baseline, delta);
 
-            // Check XOR values start at offset 4 (after bitmask)
+            // Check XOR values start at offset 5 (after seq(1) + bitmask(4))
+            int dataStart = AvatarDeltaCompression.SeqSize + AvatarDeltaCompression.BitmaskSize;
             for (int i = 0; i < 8; i++)
             {
-                Assert.Equal((byte)(current[i] ^ baseline[i]), delta[4 + i]);
+                Assert.Equal((byte)(current[i] ^ baseline[i]), delta[dataStart + i]);
             }
+        }
+
+        [Fact]
+        public void EncodeDelta_BaselineSeq_IsWritten()
+        {
+            byte[] current = { 10, 20, 30, 40, 50, 60, 70, 80 };
+            byte[] baseline = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            byte[] delta = new byte[AvatarDeltaCompression.MaxDeltaSize(current.Length)];
+
+            byte seq = 42;
+            AvatarDeltaCompression.EncodeDelta(current, baseline, delta, seq);
+
+            Assert.Equal(seq, delta[0]);
+        }
+
+        [Fact]
+        public void DecodeDelta_ReturnsBaselineSeq()
+        {
+            byte[] baseline = new byte[16];
+            byte[] current = new byte[16];
+            current[0] = 0xFF;
+            byte[] delta = new byte[AvatarDeltaCompression.MaxDeltaSize(current.Length)];
+
+            byte seq = 99;
+            AvatarDeltaCompression.EncodeDelta(current, baseline, delta, seq);
+
+            byte[] output = new byte[baseline.Length];
+            byte returnedSeq = AvatarDeltaCompression.DecodeDelta(delta, 0, baseline, output);
+
+            Assert.Equal(seq, returnedSeq);
+            Assert.Equal(current, output);
+        }
+
+        [Fact]
+        public void DecodeDelta_NetDataReader_ReturnsBaselineSeq()
+        {
+            byte[] baseline = new byte[16];
+            byte[] current = new byte[16];
+            current[0] = 0xFF;
+            byte[] delta = new byte[AvatarDeltaCompression.MaxDeltaSize(current.Length)];
+
+            byte seq = 200;
+            int written = AvatarDeltaCompression.EncodeDelta(current, baseline, delta, seq);
+
+            var writer = new Basis.Network.Core.NetDataWriter();
+            writer.Put(delta, 0, written);
+            var reader = new Basis.Network.Core.NetDataReader(writer.CopyData());
+
+            byte[] output = new byte[baseline.Length];
+            byte returnedSeq = AvatarDeltaCompression.DecodeDelta(reader, baseline, output);
+
+            Assert.Equal(seq, returnedSeq);
+            Assert.Equal(current, output);
         }
     }
 
