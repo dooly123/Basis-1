@@ -12,6 +12,7 @@ namespace Basis.Network
         // Baseline storage per player (keyed by playerID)
         private static readonly ConcurrentDictionary<ushort, byte[]> AvatarBaselines = new();
         private static readonly ConcurrentDictionary<ushort, byte> BaselineQuality = new();
+        private static readonly ConcurrentDictionary<ushort, byte> BaselineSequence = new();
 
         public static void OnDisconnect(NetPeer peer, DisconnectInfo info)
         {
@@ -43,6 +44,7 @@ namespace Basis.Network
                         ushort disconnectedId = reader.GetUShort();
                         AvatarBaselines.TryRemove(disconnectedId, out _);
                         BaselineQuality.TryRemove(disconnectedId, out _);
+                        BaselineSequence.TryRemove(disconnectedId, out _);
                     }
                     break;
                 default:
@@ -55,11 +57,12 @@ namespace Basis.Network
 
         private static void HandleAvatarKeyframe(NetPacketReader reader)
         {
-            if (reader.AvailableBytes < 4) return; // need at least playerID(2) + interval(1) + quality(1)
+            if (reader.AvailableBytes < 5) return; // need at least playerID(2) + interval(1) + quality(1) + baselineSeq(1)
 
             ushort playerId = reader.GetUShort();
             byte interval = reader.GetByte();
             byte qualityByte = reader.GetByte();
+            byte baselineSeq = reader.GetByte();
 
             var quality = (BitQuality)qualityByte;
             if (!BasisAvatarBitPacking.IsValidQuality(quality)) return;
@@ -75,6 +78,7 @@ namespace Basis.Network
             }
             reader.GetBytes(baseline, expectedSize);
             BaselineQuality[playerId] = qualityByte;
+            BaselineSequence[playerId] = baselineSeq;
 
             // Skip remaining additional avatar data (just consume it)
         }
@@ -97,9 +101,19 @@ namespace Basis.Network
             int expectedSize = BasisAvatarBitPacking.ConvertToSize(quality);
             if (baseline.Length != expectedSize) return;
 
-            // Decode XOR delta from reader (consumes bitmask + changed chunks)
+            // Decode XOR delta from reader (now reads baselineSeq + bitmask + changed chunks)
             byte[] reconstructed = new byte[expectedSize];
-            AvatarDeltaCompression.DecodeDelta(reader, baseline, reconstructed);
+            byte deltaSeq = AvatarDeltaCompression.DecodeDelta(reader, baseline, reconstructed);
+
+            // Validate baseline sequence
+            if (BaselineSequence.TryGetValue(playerId, out byte expectedSeq) && deltaSeq != expectedSeq)
+            {
+                // Sequence mismatch — clear baseline to force keyframe resync
+                AvatarBaselines.TryRemove(playerId, out _);
+                BaselineQuality.TryRemove(playerId, out _);
+                BaselineSequence.TryRemove(playerId, out _);
+                return;
+            }
 
             // Skip remaining additional avatar data (just consume it)
         }

@@ -6,24 +6,29 @@ namespace Basis.Network.Core.Compression
     /// XOR-based chunk delta compression for avatar byte payloads.
     /// Divides the payload into 8-byte chunks, emits a uint32 bitmask indicating
     /// which chunks changed, followed by only the XOR'd bytes of changed chunks.
+    /// Includes a baseline sequence byte so clients can detect mismatched baselines.
     /// </summary>
     public static class AvatarDeltaCompression
     {
         public const int ChunkSize = 8;
         public const int BitmaskSize = 4; // uint32
+        public const int SeqSize = 1;     // baseline sequence byte
 
         /// <summary>
         /// Encodes delta between current and baseline into deltaBuffer.
-        /// Format: [bitmask:4][changed_chunk_0:8][changed_chunk_1:8]...
-        /// Returns total bytes written. Returns BitmaskSize (4) if nothing changed.
+        /// Format: [baselineSeq:1][bitmask:4][changed_chunk_0:8][changed_chunk_1:8]...
+        /// Returns total bytes written.
         /// </summary>
-        public static int EncodeDelta(byte[] current, byte[] baseline, byte[] deltaBuffer)
+        public static int EncodeDelta(byte[] current, byte[] baseline, byte[] deltaBuffer, byte baselineSeq)
         {
             int payloadLen = current.Length;
             int numChunks = (payloadLen + ChunkSize - 1) / ChunkSize;
 
+            // Write baseline sequence byte first
+            deltaBuffer[0] = baselineSeq;
+
             uint bitmask = 0;
-            int writePos = BitmaskSize; // skip bitmask header
+            int writePos = SeqSize + BitmaskSize; // skip seq + bitmask header
 
             for (int chunk = 0; chunk < numChunks; chunk++)
             {
@@ -53,13 +58,22 @@ namespace Basis.Network.Core.Compression
                 }
             }
 
-            // Write bitmask little-endian at start
-            deltaBuffer[0] = (byte)(bitmask);
-            deltaBuffer[1] = (byte)(bitmask >> 8);
-            deltaBuffer[2] = (byte)(bitmask >> 16);
-            deltaBuffer[3] = (byte)(bitmask >> 24);
+            // Write bitmask little-endian after seq byte
+            deltaBuffer[SeqSize + 0] = (byte)(bitmask);
+            deltaBuffer[SeqSize + 1] = (byte)(bitmask >> 8);
+            deltaBuffer[SeqSize + 2] = (byte)(bitmask >> 16);
+            deltaBuffer[SeqSize + 3] = (byte)(bitmask >> 24);
 
             return writePos;
+        }
+
+        /// <summary>
+        /// Legacy overload without baseline sequence (for tests / backwards compat).
+        /// Uses seq=0.
+        /// </summary>
+        public static int EncodeDelta(byte[] current, byte[] baseline, byte[] deltaBuffer)
+        {
+            return EncodeDelta(current, baseline, deltaBuffer, 0);
         }
 
         /// <summary>
@@ -68,25 +82,28 @@ namespace Basis.Network.Core.Compression
         public static int MaxDeltaSize(int payloadLength)
         {
             int numChunks = (payloadLength + ChunkSize - 1) / ChunkSize;
-            return BitmaskSize + numChunks * ChunkSize;
+            return SeqSize + BitmaskSize + numChunks * ChunkSize;
         }
 
         /// <summary>
         /// Decodes a delta from raw bytes, XOR'ing with baseline into output.
-        /// deltaData starts at deltaOffset: [bitmask:4][changed_chunks...]
+        /// deltaData starts at deltaOffset: [baselineSeq:1][bitmask:4][changed_chunks...]
         /// output must be at least baseline.Length.
+        /// Returns the baselineSeq byte so callers can validate it.
         /// </summary>
-        public static void DecodeDelta(byte[] deltaData, int deltaOffset, byte[] baseline, byte[] output)
+        public static byte DecodeDelta(byte[] deltaData, int deltaOffset, byte[] baseline, byte[] output)
         {
             int payloadLen = baseline.Length;
             Buffer.BlockCopy(baseline, 0, output, 0, payloadLen);
 
-            uint bitmask = (uint)deltaData[deltaOffset]
-                         | ((uint)deltaData[deltaOffset + 1] << 8)
-                         | ((uint)deltaData[deltaOffset + 2] << 16)
-                         | ((uint)deltaData[deltaOffset + 3] << 24);
+            byte seq = deltaData[deltaOffset];
 
-            int readPos = deltaOffset + BitmaskSize;
+            uint bitmask = (uint)deltaData[deltaOffset + SeqSize]
+                         | ((uint)deltaData[deltaOffset + SeqSize + 1] << 8)
+                         | ((uint)deltaData[deltaOffset + SeqSize + 2] << 16)
+                         | ((uint)deltaData[deltaOffset + SeqSize + 3] << 24);
+
+            int readPos = deltaOffset + SeqSize + BitmaskSize;
 
             for (int chunk = 0; chunk < 32 && bitmask != 0; chunk++)
             {
@@ -96,24 +113,30 @@ namespace Basis.Network.Core.Compression
                 int start = chunk * ChunkSize;
                 for (int b = 0; b < ChunkSize; b++)
                 {
+                    if (readPos >= deltaData.Length)
+                        return seq; // guard against truncated data
                     byte xorByte = deltaData[readPos++];
                     int i = start + b;
                     if (i < payloadLen)
                         output[i] = (byte)(baseline[i] ^ xorByte);
                 }
             }
+
+            return seq;
         }
 
         /// <summary>
         /// Decodes a delta directly from a NetDataReader.
-        /// Reads: [bitmask:4][changed_chunks:N*8]
+        /// Reads: [baselineSeq:1][bitmask:4][changed_chunks:N*8]
         /// Applies XOR to baseline, writes result into output.
+        /// Returns the baselineSeq byte so callers can validate it.
         /// </summary>
-        public static void DecodeDelta(NetDataReader reader, byte[] baseline, byte[] output)
+        public static byte DecodeDelta(NetDataReader reader, byte[] baseline, byte[] output)
         {
             int payloadLen = baseline.Length;
             Buffer.BlockCopy(baseline, 0, output, 0, payloadLen);
 
+            byte seq = reader.GetByte();
             uint bitmask = reader.GetUInt();
 
             for (int chunk = 0; chunk < 32 && bitmask != 0; chunk++)
@@ -124,12 +147,16 @@ namespace Basis.Network.Core.Compression
                 int start = chunk * ChunkSize;
                 for (int b = 0; b < ChunkSize; b++)
                 {
+                    if (reader.AvailableBytes <= 0)
+                        return seq; // guard against truncated data
                     byte xorByte = reader.GetByte();
                     int i = start + b;
                     if (i < payloadLen)
                         output[i] = (byte)(baseline[i] ^ xorByte);
                 }
             }
+
+            return seq;
         }
     }
 }
